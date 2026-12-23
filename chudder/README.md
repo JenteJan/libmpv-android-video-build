@@ -12,8 +12,8 @@ instead of the ones in this repository.
   libmpv.so with media-kit's "full" set (LGPL) plus the spdif muxer, mbedTLS with
   threading, libass without fontconfig, no Lua, curl or Vulkan.
 - `mpv.patch`, on mpv `v0.42.0`:
-  - `--android-surface-colorspace=<auto|bt.2020-pq|bt.2020-hlg>`: vo=gpu and vo=gpu-next
-    tag their EGL window surface, so Android shows it as HDR. Use it with
+  - `--android-surface-colorspace=<auto|bt.2020-pq|bt.2020-hlg>`: vo=gpu
+    tags its EGL window surface, so Android shows it as HDR. Use it with
     `--egl-output-format=rgb10_a2` and matching `--target-prim`, `--target-trc` and
     `--target-peak`.
   - `--vo-mediacodec-embed-timed`: frames released on the display's vsync grid.
