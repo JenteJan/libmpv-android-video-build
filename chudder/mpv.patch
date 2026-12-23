@@ -1,0 +1,1078 @@
+diff --git a/DOCS/interface-changes/android-surface-colorspace.txt b/DOCS/interface-changes/android-surface-colorspace.txt
+new file mode 100644
+index 0000000000..ea2b64b770
+--- /dev/null
++++ b/DOCS/interface-changes/android-surface-colorspace.txt
+@@ -0,0 +1 @@
++add `--android-surface-colorspace` option
+diff --git a/DOCS/interface-changes/demuxer-cache-unselected-audio.txt b/DOCS/interface-changes/demuxer-cache-unselected-audio.txt
+new file mode 100644
+index 0000000000..db5cc371c5
+--- /dev/null
++++ b/DOCS/interface-changes/demuxer-cache-unselected-audio.txt
+@@ -0,0 +1 @@
++add `--demuxer-cache-unselected-audio` option
+diff --git a/DOCS/interface-changes/vo-mediacodec-embed-timed.txt b/DOCS/interface-changes/vo-mediacodec-embed-timed.txt
+new file mode 100644
+index 0000000000..8fef754974
+--- /dev/null
++++ b/DOCS/interface-changes/vo-mediacodec-embed-timed.txt
+@@ -0,0 +1 @@
++add `--vo-mediacodec-embed-timed` option
+diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
+index dddff27f69..99cb68fd32 100644
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -4387,6 +4387,21 @@ Demuxer
+     same, even if you seek back within the cache. This is because the back
+     buffer is only reduced when new data is read.
+ 
++``--demuxer-cache-unselected-audio=<yes|no>``
++    Keep the packets of audio tracks that are not selected in the demuxer
++    cache too (default: no). Switching to such a track then continues from the
++    cached packets instead of a refresh seek, which drops the demuxer cache and
++    reads the file again from shortly before the current position. Over a
++    network that refresh seek costs at least one request round trip of
++    silence; from the cache the switch is as quick as with a local file.
++
++    The unselected packets count as back buffer (see
++    ``--demuxer-max-back-bytes``) and are pruned like it, oldest first. This
++    has an effect only if the cache is seekable (see
++    ``--demuxer-seekable-cache``) and the back buffer is not disabled. The
++    track data is read either way for most formats, so it costs memory, not
++    bandwidth.
++
+ ``--demuxer-seekable-cache=<yes|no|auto>``
+     Debugging option to control whether seeking can use the demuxer cache
+     (default: auto). Normally you don't ever need to set this; the default
+@@ -7263,6 +7278,13 @@ them.
+     :/opt/homebrew/bin:  homebrew (ARM) install path
+     :/opt/homebrew/sbin: homebrew (ARM) install path
+ 
++``--android-surface-colorspace=<auto|bt.2020-pq|bt.2020-hlg>``
++    Tag the Android surface with a colorspace, for ``--vo=gpu`` with
++    ``--gpu-context=android`` (default: auto, leave it untagged). It is read when
++    the video output is created. This only tells the compositor what the buffers
++    hold; set ``--target-prim``, ``--target-trc``, ``--target-peak`` and
++    ``--egl-output-format=rgb10_a2`` to match.
++
+ ``--android-surface-size=<WxH>``
+     Set dimensions of the rendering surface used by the Android gpu context.
+     Needs to be set by the embedding application if the dimensions change during
+diff --git a/DOCS/man/vo.rst b/DOCS/man/vo.rst
+index b43e5d7737..9e67e75c90 100644
+--- a/DOCS/man/vo.rst
++++ b/DOCS/man/vo.rst
+@@ -699,6 +699,20 @@ Available video output drivers are:
+     To use hardware decoding with ``--vo=gpu`` instead, use ``--hwdec=mediacodec``
+     or ``mediacodec-copy`` along with ``--gpu-context=android``.
+ 
++    The following global options are supported by this video output:
++
++    ``--vo-mediacodec-embed-timed=<yes|no>``
++        Release each frame about two refreshes ahead with a presentation
++        timestamp snapped to the display's vsync grid (sampled with
++        AChoreographer), instead of releasing it at its target time without
++        one (default: no). The Surface keeps only the newest buffer at each
++        vsync, so untimed releases that land inside one refresh show one frame
++        twice and never show the other; timed, every frame gets its own
++        refresh. Also reports the display refresh rate, which the
++        ``--video-sync=display-...`` modes need. Frame timelines (Android 13+)
++        give the exact grid; Android 10-12 estimate it from frame times; older
++        versions release with unsnapped timestamps.
++
+ ``wlshm`` (Wayland only)
+     Shared memory video output driver without hardware acceleration that works
+     whenever Wayland is present.
+diff --git a/audio/out/ao_audiotrack.c b/audio/out/ao_audiotrack.c
+index f483ccc8e8..8b8a1008dd 100644
+--- a/audio/out/ao_audiotrack.c
++++ b/audio/out/ao_audiotrack.c
+@@ -673,7 +673,7 @@ static int init(struct ao *ao)
+         p->format = AudioFormat.ENCODING_PCM_16BIT;
+     }
+ 
+-    if (AudioTrack.getNativeOutputSampleRate) {
++    if (AudioTrack.getNativeOutputSampleRate && p->format != AudioFormat.ENCODING_IEC61937) {
+         jint samplerate = MP_JNI_CALL_STATIC_INT(
+             AudioTrack.clazz,
+             AudioTrack.getNativeOutputSampleRate,
+@@ -711,7 +711,15 @@ static int init(struct ao *ao)
+     };
+     static_assert(MP_ARRAY_SIZE(layout_map) == MP_ARRAY_SIZE(layouts), "");
+     if (p->format == AudioFormat.ENCODING_IEC61937) {
+-        p->channel_config = AudioFormat.CHANNEL_OUT_STEREO;
++        if (ao->channels.num == 8 && AudioFormat.CHANNEL_OUT_7POINT1_SURROUND) {
++            p->channel_config = AudioFormat.CHANNEL_OUT_7POINT1_SURROUND;
++        } else if (ao->channels.num == 2) {
++            p->channel_config = AudioFormat.CHANNEL_OUT_STEREO;
++        } else {
++            MP_ERR(ao, "IEC 61937 with %d channels is not supported\n", ao->channels.num);
++            goto error;
++        }
++        MP_VERBOSE(ao, "IEC 61937 passthrough: %d Hz, %d channels\n", ao->samplerate, ao->channels.num);
+     } else {
+         struct mp_chmap_sel sel = {0};
+         for (int i = 0; i < MP_ARRAY_SIZE(layouts); i++) {
+diff --git a/demux/demux.c b/demux/demux.c
+index 296993b63f..475a5d6508 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -109,6 +109,7 @@ const struct m_sub_options demux_conf = {
+         {"demuxer-max-back-bytes", OPT_BYTE_SIZE(max_bytes_bw),
+             M_RANGE(0, M_MAX_MEM_BYTES)},
+         {"demuxer-donate-buffer", OPT_BOOL(donate_fw)},
++        {"demuxer-cache-unselected-audio", OPT_BOOL(cache_unselected_audio)},
+         {"force-seekable", OPT_BOOL(force_seekable)},
+         {"cache-secs", OPT_DOUBLE(min_secs_cache), M_RANGE(0, DBL_MAX)},
+         {"access-references", OPT_BOOL(access_references)},
+@@ -214,6 +215,7 @@ struct demux_internal {
+     size_t max_bytes;
+     size_t max_bytes_bw;
+     bool seekable_cache;
++    bool cache_unselected_audio; // keep packets of unselected audio streams
+     bool using_network_cache_opts;
+     char *record_filename;
+ 
+@@ -401,6 +403,9 @@ struct demux_stream {
+ 
+     // demuxer state
+     bool selected;          // user wants packets from this stream
++    bool shadow;            // not selected, but packets are cached anyway
++                            // (no reader; they count as back buffer), so
++                            // selecting it can skip the refresh seek
+     bool eager;             // try to keep at least 1 packet queued
+                             // if false, this stream is disabled, or passively
+                             // read (like subtitles)
+@@ -896,11 +901,46 @@ static void wakeup_ds(struct demux_stream *ds)
+     }
+ }
+ 
++// Recompute which unselected streams have their packets cached (ds->shadow).
++// A stream that stops being cached loses its packets. Returns whether the set
++// of streams the low level demuxer has to read changed.
++static bool update_shadow_state(struct demux_internal *in)
++{
++    bool changed = false;
++
++    for (int n = 0; n < in->num_streams; n++) {
++        struct demux_stream *ds = in->streams[n]->ds;
++
++        bool shadow = in->cache_unselected_audio && !ds->selected &&
++                      ds->type == STREAM_AUDIO && !ds->sh->absent &&
++                      !ds->sh->attached_picture;
++        if (ds->shadow == shadow)
++            continue;
++
++        ds->shadow = shadow;
++        changed = true;
++
++        if (!ds->selected && !ds->shadow) {
++            for (int i = 0; i < in->num_ranges; i++) {
++                struct demux_cached_range *range = in->ranges[i];
++                if (ds->index < range->num_streams) {
++                    clear_queue(range->streams[ds->index]);
++                    update_seek_ranges(range);
++                }
++            }
++        }
++    }
++
++    return changed;
++}
++
+ static void update_stream_eager_state(struct demux_internal *in)
+ {
+     bool any_av_streams = false;
+     bool any_streams = false;
+ 
++    update_shadow_state(in);
++
+     for (int n = 0; n < in->num_streams; n++) {
+         struct demux_stream *s = in->streams[n]->ds;
+ 
+@@ -960,7 +1000,7 @@ static void update_stream_selection_state(struct demux_internal *in,
+     for (int n = 0; n < in->num_ranges; n++) {
+         struct demux_cached_range *range = in->ranges[n];
+ 
+-        if (!ds->selected)
++        if (!ds->selected && !ds->shadow)
+             clear_queue(range->streams[ds->index]);
+ 
+         update_seek_ranges(range);
+@@ -2175,7 +2215,10 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
+ 
+     struct demux_queue *queue = ds->queue;
+ 
+-    bool drop = !ds->selected || in->seeking || ds->sh->attached_picture;
++    // (Backward demuxing reads packet runs out of order; keep only what the
++    // reader needs then.)
++    bool drop = !(ds->selected || (ds->shadow && !in->back_demuxing)) ||
++                in->seeking || ds->sh->attached_picture;
+ 
+     if (!drop) {
+         // If libavformat splits packets, some packets will have pos unset, so
+@@ -2206,7 +2249,8 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
+         return;
+     }
+ 
+-    record_packet(in, dp);
++    if (ds->selected)
++        record_packet(in, dp);
+ 
+     if (in->cache && in->d_user->opts->disk_cache && !dp->is_wrapped_avframe) {
+         int64_t pos = demux_cache_write(in->cache, dp);
+@@ -2226,7 +2270,9 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
+ 
+     // (keep in mind that even if the reader went out of data, the queue is not
+     // necessarily empty due to the backbuffer)
+-    if (!ds->reader_head && (!ds->skip_to_keyframe || dp->keyframe)) {
++    if (!ds->reader_head && !ds->shadow &&
++        (!ds->skip_to_keyframe || dp->keyframe))
++    {
+         ds->reader_head = dp;
+         ds->skip_to_keyframe = false;
+     }
+@@ -2343,7 +2389,7 @@ static bool read_packet(struct demux_internal *in)
+             read_more |= !ds->reader_head;
+             if (in->back_demuxing)
+                 read_more |= ds->back_restarting || ds->back_resuming;
+-        } else {
++        } else if (!ds->shadow) {
+             if (lazy_stream_needs_wait(ds)) {
+                 read_more = true;
+             } else {
+@@ -2672,6 +2718,14 @@ static void update_opts(struct demuxer *demuxer)
+         in->using_network_cache_opts = false;
+     }
+ 
++    // Unselected packets live in the back buffer, so they need one.
++    in->cache_unselected_audio = opts->cache_unselected_audio &&
++                                 in->seekable_cache && in->max_bytes_bw > 0;
++    if (update_shadow_state(in)) {
++        update_stream_eager_state(in);
++        in->tracks_switched = true;
++    }
++
+     if (in->seekable_cache && opts->disk_cache && !in->cache) {
+         in->cache = demux_cache_create(in->global, in->log);
+         if (!in->cache)
+@@ -3839,8 +3893,8 @@ static void switch_current_range(struct demux_internal *in,
+         for (int n = 0; n < in->num_streams; n++) {
+             struct demux_stream *ds = in->streams[n]->ds;
+             // This is needed to resume or join the range at all.
+-            if (ds->selected && !(ds->global_correct_dts ||
+-                                  ds->global_correct_pos))
++            if ((ds->selected || ds->shadow) && !(ds->global_correct_dts ||
++                                                  ds->global_correct_pos))
+             {
+                 MP_VERBOSE(in, "discarding unseekable range due to stream %d\n", n);
+                 clear_cached_range(in, old);
+@@ -4013,6 +4067,9 @@ static void execute_cache_seek(struct demux_internal *in,
+         struct demux_stream *ds = in->streams[n]->ds;
+         struct demux_queue *queue = range->streams[n];
+ 
++        if (ds->shadow)
++            continue; // cached, but nobody reads it
++
+         struct demux_packet *target = find_seek_target(queue, pts, flags);
+         ds->reader_head = target;
+         ds->skip_to_keyframe = !target;
+@@ -4045,7 +4102,7 @@ static void execute_cache_seek(struct demux_internal *in,
+         for (int n = 0; n < in->num_streams; n++) {
+             struct demux_stream *ds = in->streams[n]->ds;
+ 
+-            ds->refreshing = ds->selected;
++            ds->refreshing = ds->selected || ds->shadow;
+         }
+ 
+         MP_VERBOSE(in, "resuming demuxer to end of cached range\n");
+@@ -4284,6 +4341,44 @@ static void refresh_track(struct demux_internal *in, struct sh_stream *stream,
+     }
+ }
+ 
++// Let a stream whose packets were cached while it was unselected continue
++// from the cache instead of a refresh seek. The reader starts at the same
++// overlap a refresh seek would use; the player drops what is before ref_pts.
++// Returns false if the cache does not reach back far enough.
++static bool resume_from_shadow_packets(struct demux_internal *in,
++                                       struct demux_stream *ds, double ref_pts)
++{
++    struct demux_queue *queue = ds->queue;
++
++    if (ref_pts == MP_NOPTS_VALUE || in->back_demuxing || in->seeking ||
++        !queue->head)
++        return false;
++
++    double start_ts = ref_pts;
++    for (int n = 0; n < in->num_streams; n++) {
++        struct demux_stream *other = in->streams[n]->ds;
++        if (other != ds && other->selected &&
++            (other->type == STREAM_VIDEO || other->type == STREAM_AUDIO))
++            start_ts = MP_PTS_MIN(start_ts, other->base_ts);
++    }
++
++    struct demux_packet *target = find_seek_target(queue, start_ts - 1.0, 0);
++    if (!target)
++        return false;
++    double target_ts;
++    compute_keyframe_times(target, &target_ts, NULL);
++    if (target_ts == MP_NOPTS_VALUE || target_ts > start_ts)
++        return false;
++
++    ds->reader_head = target;
++    ds->skip_to_keyframe = false;
++    ds->base_ts = MP_PTS_OR_DEF(target->pts, target->dts);
++    update_seek_ranges(in->current_range);
++    MP_VERBOSE(in, "track %d continues from cached packet %f (no refresh "
++               "seek)\n", ds->index, target_ts);
++    return true;
++}
++
+ static bool select_track(struct demux_internal *in,
+                          struct sh_stream *stream,
+                          double ref_pts, bool selected)
+@@ -4292,11 +4387,15 @@ static bool select_track(struct demux_internal *in,
+     if (ds->selected == selected)
+         return false;
+     MP_VERBOSE(in, "%sselect track %d\n", selected ? "" : "de", stream->index);
++    bool was_shadow = ds->shadow && !ds->refreshing;
+     ds->selected = selected;
+     update_stream_selection_state(in, ds);
+     in->tracks_switched = true;
+-    if (ds->selected)
+-        refresh_track(in, stream, ref_pts);
++    if (ds->selected) {
++        double pts = MP_ADD_PTS(ref_pts, -in->ts_offset);
++        if (!(was_shadow && resume_from_shadow_packets(in, ds, pts)))
++            refresh_track(in, stream, ref_pts);
++    }
+     return true;
+ }
+ 
+@@ -4383,16 +4482,16 @@ void demuxer_refresh_track(struct demuxer *demuxer, struct sh_stream *stream,
+ }
+ 
+ // This is for demuxer implementations only. demuxer_select_track() sets the
+-// logical state, while this function returns the actual state (in case the
+-// demuxer attempts to cache even unselected packets for track switching - this
+-// will potentially be done in the future).
++// logical state, while this function returns the actual state (it's also true
++// for unselected streams whose packets are cached for track switching, see
++// --demuxer-cache-unselected-audio).
+ bool demux_stream_is_selected(struct sh_stream *stream)
+ {
+     if (!stream)
+         return false;
+     bool r = false;
+     mp_mutex_lock(&stream->ds->in->lock);
+-    r = stream->ds->selected;
++    r = stream->ds->selected || stream->ds->shadow;
+     mp_mutex_unlock(&stream->ds->in->lock);
+     return r;
+ }
+@@ -4622,7 +4721,8 @@ static void dump_cache(struct demux_internal *in, double start, double end)
+             struct demux_queue *q = r->streams[i];
+             struct demux_stream *ds = q->ds;
+ 
+-            ds->dump_pos = find_seek_target(q, pts, flags);
++            // (Packets of unselected streams have no sink in the dump.)
++            ds->dump_pos = ds->selected ? find_seek_target(q, pts, flags) : NULL;
+         }
+ 
+         // We need to reinterleave the separate streams somehow, which makes
+diff --git a/demux/demux.h b/demux/demux.h
+index 00e3f5ad15..398cad51ed 100644
+--- a/demux/demux.h
++++ b/demux/demux.h
+@@ -69,6 +69,7 @@ struct demux_opts {
+     int64_t max_bytes;
+     int64_t max_bytes_bw;
+     bool donate_fw;
++    bool cache_unselected_audio;
+     double min_secs;
+     double hyst_secs;
+     int64_t hyst_bytes;
+diff --git a/include/mpv/client.h b/include/mpv/client.h
+index f970b9ab5d..ec30bda5a0 100644
+--- a/include/mpv/client.h
++++ b/include/mpv/client.h
+@@ -1734,6 +1734,12 @@ MPV_EXPORT mpv_event *mpv_wait_event(mpv_handle *ctx, double timeout);
+  */
+ MPV_EXPORT void mpv_wakeup(mpv_handle *ctx);
+ 
++/**
++ * Calls av_jni_set_java_vm() with the given JavaVM* (media_kit, Android).
++ * The symbol is not visible when libavcodec is linked statically.
++ */
++MPV_EXPORT int mpv_lavc_set_java_vm(void *vm);
++
+ /**
+  * Set a custom function that should be called when there are new events. Use
+  * this if blocking in mpv_wait_event() to wait for new events is not feasible.
+diff --git a/options/options.c b/options/options.c
+index a432414551..e17b09de3e 100644
+--- a/options/options.c
++++ b/options/options.c
+@@ -250,6 +250,8 @@ static const m_option_t mp_vo_opt_list[] = {
+ #endif
+ #if HAVE_EGL_ANDROID
+     {"android-surface-size", OPT_SIZE_BOX(android_surface_size)},
++    {"android-surface-colorspace", OPT_CHOICE(android_surface_colorspace,
++        {"auto", 0}, {"bt.2020-pq", 1}, {"bt.2020-hlg", 2})},
+ #endif
+ #if HAVE_D3D11
+     {"d3d11-composition-size", OPT_SIZE_BOX(d3d11_composition_size)},
+diff --git a/options/options.h b/options/options.h
+index 1f8e7cb093..9bd43be220 100644
+--- a/options/options.h
++++ b/options/options.h
+@@ -86,6 +86,7 @@ typedef struct mp_vo_opts {
+     int video_sync;
+ 
+     struct m_geometry android_surface_size;
++    int android_surface_colorspace;
+ 
+     struct m_geometry d3d11_composition_size;
+ 
+diff --git a/player/client.c b/player/client.c
+index de977a99f4..f52e1e09ca 100644
+--- a/player/client.c
++++ b/player/client.c
+@@ -22,6 +22,8 @@
+ #include <stdint.h>
+ #include <stdlib.h>
+ 
++#include <libavcodec/jni.h>
++
+ #include "common/common.h"
+ #include "common/global.h"
+ #include "common/msg.h"
+@@ -970,6 +972,11 @@ mpv_event *mpv_wait_event(mpv_handle *ctx, double timeout)
+     return event;
+ }
+ 
++int mpv_lavc_set_java_vm(void *vm)
++{
++    return av_jni_set_java_vm(vm, NULL);
++}
++
+ void mpv_wakeup(mpv_handle *ctx)
+ {
+     mp_mutex_lock(&ctx->lock);
+diff --git a/video/out/gpu/video.c b/video/out/gpu/video.c
+index 6122e51422..7c4dccee43 100644
+--- a/video/out/gpu/video.c
++++ b/video/out/gpu/video.c
+@@ -3883,9 +3883,19 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
+         if (ok) {
+             struct ra_tex **tex = p->hwdec_mapper->tex;
+             for (int n = 0; n < p->plane_count; n++) {
++                // A decoder hands over its whole buffer, padded past the
++                // picture (a 720-wide frame in a 768-wide buffer): the plane
++                // is the picture, the texture only holds it. Sized as the
++                // texture, the padding was stretched into view - the green
++                // bars of hwdec=mediacodec (aimagereader) on Android.
++                int pw = tex[n]->params.w, ph = tex[n]->params.h;
++                if (p->plane_count == 1) {
++                    pw = MPMIN(pw, p->image_params.w);
++                    ph = MPMIN(ph, p->image_params.h);
++                }
+                 vimg->planes[n] = (struct texplane){
+-                    .w = tex[n]->params.w,
+-                    .h = tex[n]->params.h,
++                    .w = pw,
++                    .h = ph,
+                     .tex = tex[n],
+                     .flipped = p->image_params.vflip,
+                 };
+diff --git a/video/out/opengl/context_android.c b/video/out/opengl/context_android.c
+index 0a12cf8add..9d96b0d340 100644
+--- a/video/out/opengl/context_android.c
++++ b/video/out/opengl/context_android.c
+@@ -20,9 +20,20 @@
+ 
+ #include "video/out/android_common.h"
+ #include "egl_helpers.h"
++#include "utils.h"
+ #include "common/common.h"
+ #include "context.h"
+ 
++#ifndef EGL_GL_COLORSPACE_KHR
++#define EGL_GL_COLORSPACE_KHR 0x309D
++#endif
++#ifndef EGL_GL_COLORSPACE_BT2020_PQ_EXT
++#define EGL_GL_COLORSPACE_BT2020_PQ_EXT 0x3340
++#endif
++#ifndef EGL_GL_COLORSPACE_BT2020_HLG_EXT
++#define EGL_GL_COLORSPACE_BT2020_HLG_EXT 0x3540
++#endif
++
+ struct priv {
+     struct GL gl;
+     EGLDisplay egl_display;
+@@ -52,6 +63,43 @@ static void android_uninit(struct ra_ctx *ctx)
+     vo_android_uninit(ctx->vo);
+ }
+ 
++// The surface with the colorspace asked for (--android-surface-colorspace), so
++// the compositor knows what the buffers hold. It has to be an attribute: the
++// EGL loader sets the window's dataspace on every surface it creates.
++static EGLSurface create_surface(struct ra_ctx *ctx, EGLConfig config,
++                                 ANativeWindow *window)
++{
++    struct priv *p = ctx->priv;
++    static const struct {
++        const char *ext;
++        EGLint value;
++    } spaces[] = {
++        [1] = {"EGL_EXT_gl_colorspace_bt2020_pq", EGL_GL_COLORSPACE_BT2020_PQ_EXT},
++        [2] = {"EGL_EXT_gl_colorspace_bt2020_hlg", EGL_GL_COLORSPACE_BT2020_HLG_EXT},
++    };
++
++    int space = ctx->vo->opts->android_surface_colorspace;
++    if (space) {
++        const char *exts = eglQueryString(p->egl_display, EGL_EXTENSIONS);
++        EGLSurface surface = EGL_NO_SURFACE;
++        if (gl_check_extension(exts, spaces[space].ext)) {
++            EGLint attribs[] = {
++                EGL_GL_COLORSPACE_KHR, spaces[space].value,
++                EGL_NONE
++            };
++            surface = eglCreateWindowSurface(p->egl_display, config,
++                                             (EGLNativeWindowType)window, attribs);
++        }
++        if (surface != EGL_NO_SURFACE)
++            return surface;
++        MP_WARN(ctx, "No surface in the requested colorspace (%s).\n",
++                spaces[space].ext);
++    }
++
++    return eglCreateWindowSurface(p->egl_display, config,
++                                  (EGLNativeWindowType)window, NULL);
++}
++
+ static bool android_init(struct ra_ctx *ctx)
+ {
+     struct priv *p = ctx->priv = talloc_zero(ctx, struct priv);
+@@ -74,8 +122,7 @@ static bool android_init(struct ra_ctx *ctx)
+     eglGetConfigAttrib(p->egl_display, config, EGL_NATIVE_VISUAL_ID, &format);
+     ANativeWindow_setBuffersGeometry(native_window, 0, 0, format);
+ 
+-    p->egl_surface = eglCreateWindowSurface(p->egl_display, config,
+-                                    (EGLNativeWindowType)native_window, NULL);
++    p->egl_surface = create_surface(ctx, config, native_window);
+ 
+     if (p->egl_surface == EGL_NO_SURFACE) {
+         MP_FATAL(ctx, "Could not create EGL surface!\n");
+diff --git a/video/out/vo_mediacodec_embed.c b/video/out/vo_mediacodec_embed.c
+index 985b52660f..dd0adcbced 100644
+--- a/video/out/vo_mediacodec_embed.c
++++ b/video/out/vo_mediacodec_embed.c
+@@ -15,18 +15,300 @@
+  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include <dlfcn.h>
++#include <math.h>
++#include <time.h>
++
++#include <android/choreographer.h>
++#include <android/looper.h>
++
+ #include <libavcodec/mediacodec.h>
+ #include <libavutil/hwcontext.h>
+ #include <libavutil/hwcontext_mediacodec.h>
+ 
+ #include "common/common.h"
++#include "common/msg.h"
++#include "options/m_option.h"
++#include "osdep/threads.h"
++#include "osdep/timer.h"
+ #include "vo.h"
+ #include "video/mp_image.h"
+ #include "video/hwdec.h"
+ 
++/*
++ * Timed release (--vo-mediacodec-embed-timed=yes)
++ *
++ * Without it, every frame is released to the Surface as soon as its target
++ * time comes, with no timestamp. SurfaceFlinger latches the newest buffer at
++ * each vsync, so two releases that land inside one refresh show one frame
++ * twice and never show the other. With the release phase close to a vsync
++ * edge (stationary when the display runs at the video's rate), wake-up jitter
++ * alone flips frames between refreshes all the time.
++ *
++ * With it, each frame is released a little ahead (about two refreshes) with a
++ * presentation timestamp snapped to the display's vsync grid, like ExoPlayer
++ * does. SurfaceFlinger then holds every buffer for its own refresh. Frames are
++ * assigned to vsyncs with hysteresis, so jitter of the target times cannot
++ * make two neighbouring frames share or skip a refresh either.
++ *
++ * The vsync grid comes from AChoreographer on a helper thread: the expected
++ * presentation times of the frame timelines (API 33+), or the frame time
++ * (API 29-32, with ExoPlayer's 80% offset). Without either, the frames still
++ * carry their unsnapped target times.
++ */
++
++// One shared sampler thread per process: AChoreographer is bound to the
++// thread that created it and is not released when that thread ends, so a
++// thread per VO would leak one display event connection per file.
++struct vsync_sampler {
++    mp_mutex lock;
++    mp_cond wakeup;
++    bool started;
++    bool ok;
++    ALooper *looper;
++    AChoreographer *choreographer;
++    int users;
++    bool posted;
++    bool want_post;
++
++    // Grid: ref + k * period, CLOCK_MONOTONIC ns.
++    int64_t ref;
++    int64_t period;
++    int64_t sampled_at; // CLOCK_MONOTONIC ns of the last sample
++    double offset_frac; // release this fraction of a period before the vsync
++    // frame-time fallback: last frame time and recent deltas
++    int64_t prev_frame;
++    int64_t deltas[8];
++    int num_deltas;
++    int next_delta;
++
++    void (*post_vsync)(AChoreographer *, AChoreographer_vsyncCallback, void *);
++    void (*post_frame64)(AChoreographer *, AChoreographer_frameCallback64, void *);
++    size_t (*timelines_length)(const AChoreographerFrameCallbackData *);
++    size_t (*preferred_index)(const AChoreographerFrameCallbackData *);
++    int64_t (*expected_present)(const AChoreographerFrameCallbackData *, size_t);
++};
++
++static struct vsync_sampler sampler;
++static mp_once sampler_once = MP_STATIC_ONCE_INITIALIZER;
++
++static int64_t mono_ns(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return ts.tv_sec * INT64_C(1000000000) + ts.tv_nsec;
++}
++
++static void sampler_post_locked(void);
++
++static void on_vsync(const AChoreographerFrameCallbackData *data, void *arg)
++{
++    struct vsync_sampler *s = &sampler;
++    size_t n = s->timelines_length(data);
++    if (n < 1)
++        return;
++    size_t pref = s->preferred_index(data);
++    if (pref >= n)
++        pref = 0;
++    int64_t ref = s->expected_present(data, pref);
++    int64_t period = 0;
++    if (n >= 2) {
++        // The timelines are one refresh apart.
++        period = (s->expected_present(data, n - 1) - s->expected_present(data, 0)) /
++                 (int64_t)(n - 1);
++    }
++    mp_mutex_lock(&s->lock);
++    s->posted = false;
++    if (period > MP_TIME_MS_TO_NS(2) && period < MP_TIME_MS_TO_NS(200)) {
++        s->ref = ref;
++        s->period = period;
++        s->sampled_at = mono_ns();
++        s->offset_frac = 0.5;
++    }
++    sampler_post_locked();
++    mp_mutex_unlock(&s->lock);
++}
++
++static void on_frame64(int64_t frame_time, void *arg)
++{
++    struct vsync_sampler *s = &sampler;
++    mp_mutex_lock(&s->lock);
++    s->posted = false;
++    if (s->prev_frame > 0) {
++        int64_t d = frame_time - s->prev_frame;
++        if (d > MP_TIME_MS_TO_NS(2) && d < MP_TIME_MS_TO_NS(500)) {
++            s->deltas[s->next_delta] = d;
++            s->next_delta = (s->next_delta + 1) % MP_ARRAY_SIZE(s->deltas);
++            s->num_deltas = MPMIN(s->num_deltas + 1, MP_ARRAY_SIZE(s->deltas));
++        }
++    }
++    s->prev_frame = frame_time;
++    if (s->num_deltas >= 4) {
++        // Missed callbacks only make deltas longer: average the ones close to
++        // the shortest.
++        int64_t min = INT64_MAX;
++        for (int i = 0; i < s->num_deltas; i++)
++            min = MPMIN(min, s->deltas[i]);
++        int64_t sum = 0;
++        int cnt = 0;
++        for (int i = 0; i < s->num_deltas; i++) {
++            if (s->deltas[i] < min + min / 10) {
++                sum += s->deltas[i];
++                cnt++;
++            }
++        }
++        s->ref = frame_time;
++        s->period = sum / cnt;
++        s->sampled_at = mono_ns();
++        s->offset_frac = 0.8;
++    }
++    sampler_post_locked();
++    mp_mutex_unlock(&s->lock);
++}
++
++// Called on the sampler thread with the lock held.
++static void sampler_post_locked(void)
++{
++    struct vsync_sampler *s = &sampler;
++    if (s->posted || s->users < 1 || !s->choreographer)
++        return;
++    if (s->post_vsync) {
++        s->post_vsync(s->choreographer, on_vsync, NULL);
++    } else {
++        s->post_frame64(s->choreographer, on_frame64, NULL);
++    }
++    s->posted = true;
++}
++
++static MP_THREAD_VOID sampler_thread(void *arg)
++{
++    struct vsync_sampler *s = &sampler;
++    mp_thread_set_name("mc-vsync");
++    ALooper *looper = ALooper_prepare(0);
++    AChoreographer *ch = looper ? AChoreographer_getInstance() : NULL;
++
++    mp_mutex_lock(&s->lock);
++    s->looper = looper;
++    s->choreographer = ch;
++    s->ok = looper && ch;
++    s->started = true;
++    if (looper)
++        ALooper_acquire(looper);
++    mp_cond_broadcast(&s->wakeup);
++    mp_mutex_unlock(&s->lock);
++
++    if (!s->ok)
++        MP_THREAD_RETURN();
++
++    // Lives for the rest of the process; idles when nobody samples.
++    while (1) {
++        ALooper_pollOnce(-1, NULL, NULL, NULL);
++        mp_mutex_lock(&s->lock);
++        if (s->want_post) {
++            s->want_post = false;
++            sampler_post_locked();
++        }
++        mp_mutex_unlock(&s->lock);
++    }
++    MP_THREAD_RETURN();
++}
++
++static void sampler_init(void)
++{
++    struct vsync_sampler *s = &sampler;
++    mp_mutex_init(&s->lock);
++    mp_cond_init(&s->wakeup);
++
++    void *lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
++    if (!lib)
++        return;
++    s->post_vsync = dlsym(lib, "AChoreographer_postVsyncCallback");
++    s->timelines_length = dlsym(lib, "AChoreographerFrameCallbackData_getFrameTimelinesLength");
++    s->preferred_index = dlsym(lib, "AChoreographerFrameCallbackData_getPreferredFrameTimelineIndex");
++    s->expected_present = dlsym(lib, "AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos");
++    if (!s->post_vsync || !s->timelines_length || !s->preferred_index || !s->expected_present)
++        s->post_vsync = NULL;
++    s->post_frame64 = dlsym(lib, "AChoreographer_postFrameCallback64");
++    if (!s->post_vsync && !s->post_frame64)
++        return;
++
++    mp_thread thread;
++    if (mp_thread_create(&thread, sampler_thread, NULL))
++        return;
++    mp_thread_detach(thread);
++
++    mp_mutex_lock(&s->lock);
++    while (!s->started)
++        mp_cond_wait(&s->wakeup, &s->lock);
++    mp_mutex_unlock(&s->lock);
++}
++
++static bool sampler_acquire(void)
++{
++    struct vsync_sampler *s = &sampler;
++    mp_exec_once(&sampler_once, sampler_init);
++    if (!s->ok)
++        return false;
++    mp_mutex_lock(&s->lock);
++    s->users++;
++    s->want_post = true;
++    mp_mutex_unlock(&s->lock);
++    ALooper_wake(s->looper);
++    return true;
++}
++
++static void sampler_release(void)
++{
++    struct vsync_sampler *s = &sampler;
++    mp_mutex_lock(&s->lock);
++    s->users--;
++    if (s->users < 1) {
++        // Stale once nobody samples; the display may change meanwhile.
++        s->sampled_at = 0;
++        s->num_deltas = 0;
++        s->prev_frame = 0;
++    }
++    mp_mutex_unlock(&s->lock);
++}
++
++struct vsync_grid {
++    int64_t ref, period;
++    double offset_frac;
++};
++
++static bool sampler_grid(struct vsync_grid *g, int64_t now)
++{
++    struct vsync_sampler *s = &sampler;
++    mp_mutex_lock(&s->lock);
++    bool ok = s->sampled_at > 0 && now - s->sampled_at < MP_TIME_MS_TO_NS(500) &&
++              s->period > 0;
++    *g = (struct vsync_grid){s->ref, s->period, s->offset_frac};
++    mp_mutex_unlock(&s->lock);
++    return ok;
++}
++
++static int64_t closest_vsync(const struct vsync_grid *g, int64_t t)
++{
++    return g->ref + (int64_t)llround((double)(t - g->ref) / g->period) * g->period;
++}
++
+ struct priv {
+     struct mp_image *next_image;
+     struct mp_hwdec_ctx hwctx;
++
++    bool timed; // option
++
++    // timed release state
++    bool sampling;
++    int64_t next_pts;       // mp_time_ns() target of next_image, 0 = now
++    bool next_synced;       // display-sync frame (no target time, one per vsync)
++    bool have_last;
++    int64_t last_target;    // CLOCK_MONOTONIC target of the last frame
++    int64_t last_vsync;     // CLOCK_MONOTONIC vsync assigned to the last frame
++    int64_t last_display;   // mp_time_ns() of last_vsync, for get_vsync
++    int64_t lead;           // current flip-queue offset
++    int64_t period;         // last reported refresh period
++    double display_fps;
+ };
+ 
+ static AVBufferRef *create_mediacodec_device_ref(struct vo *vo)
+@@ -62,12 +344,124 @@ static int preinit(struct vo *vo)
+     }
+ 
+     hwdec_devices_add(vo->hwdec_devs, &p->hwctx);
++
++    if (p->timed) {
++        p->sampling = sampler_acquire();
++        MP_VERBOSE(vo, "Timed release, vsync grid from %s.\n",
++                   !p->sampling ? "nowhere (unsnapped timestamps)" :
++                   sampler.post_vsync ? "frame timelines" : "frame times");
++    }
+     return 0;
+ }
+ 
++// Keep frames coming about two refreshes before their time.
++static void update_timing(struct vo *vo, const struct vsync_grid *g, bool have)
++{
++    struct priv *p = vo->priv;
++    int64_t lead = have ? MPCLAMP(2 * g->period, MP_TIME_MS_TO_NS(30), MP_TIME_MS_TO_NS(100))
++                        : MP_TIME_MS_TO_NS(50);
++    if (llabs(lead - p->lead) > MP_TIME_MS_TO_NS(1)) {
++        p->lead = lead;
++        vo_set_queue_params(vo, lead, vo_get_num_req_frames(vo), vo_get_num_frame_refs(vo));
++    }
++    if (have && llabs(g->period - p->period) > g->period / 1000) {
++        p->period = g->period;
++        p->display_fps = 1e9 / g->period;
++        MP_VERBOSE(vo, "Display refresh %.3f Hz.\n", p->display_fps);
++        vo_event(vo, VO_EVENT_WIN_STATE);
++    }
++}
++
++// The vsync a frame due at target goes out on. Successive frames keep their
++// spacing in whole refreshes until the target has drifted 3/4 of a refresh
++// away, so jitter near the middle between two vsyncs cannot put two frames on
++// one refresh (one never shown) and leave the next refresh with a repeat.
++static int64_t assign_vsync(struct priv *p, const struct vsync_grid *g, int64_t target)
++{
++    int64_t v;
++    int64_t since = target - p->last_target;
++    if (p->have_last && since > 0 && since < MP_TIME_MS_TO_NS(1000)) {
++        int64_t steps = llround((double)since / g->period);
++        v = closest_vsync(g, p->last_vsync + steps * g->period);
++        if (llabs(target - v) > g->period * 3 / 4)
++            v = closest_vsync(g, target);
++    } else {
++        v = closest_vsync(g, target);
++    }
++    p->have_last = true;
++    p->last_target = target;
++    p->last_vsync = v;
++    return v;
++}
++
++static void flip_page_timed(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    int64_t now_mp = mp_time_ns();
++    int64_t now = mono_ns();
++    struct vsync_grid g = {0};
++    bool have = p->sampling && sampler_grid(&g, now);
++    update_timing(vo, &g, have);
++
++    AVMediaCodecBuffer *buffer = p->next_image ?
++        (AVMediaCodecBuffer *)p->next_image->planes[3] : NULL;
++
++    if (p->next_synced) {
++        // Display sync: behave like a FIFO swap chain, one flip per refresh.
++        if (!have) {
++            if (buffer)
++                av_mediacodec_release_buffer(buffer, 1);
++            p->have_last = false;
++            goto done;
++        }
++        int64_t v;
++        if (p->have_last && p->last_vsync + g.period >= now + g.period / 2) {
++            v = closest_vsync(&g, p->last_vsync + g.period);
++        } else {
++            v = closest_vsync(&g, now + p->lead);
++        }
++        int64_t wait = v - p->lead - now;
++        if (wait > 0)
++            mp_sleep_ns(MPMIN(wait, MP_TIME_MS_TO_NS(100)));
++        if (buffer)
++            av_mediacodec_render_buffer_at_time(buffer, v - (int64_t)(g.offset_frac * g.period));
++        p->have_last = true;
++        p->last_vsync = v;
++        p->last_target = v;
++        p->last_display = now_mp + (v - now);
++        goto done;
++    }
++
++    if (!buffer)
++        return;
++
++    if (p->next_pts <= 0) {
++        av_mediacodec_release_buffer(buffer, 1);
++        p->have_last = false;
++        goto done;
++    }
++
++    int64_t target = p->next_pts - now_mp + now;
++    int64_t when = target;
++    if (have) {
++        int64_t v = assign_vsync(p, &g, target);
++        when = v - (int64_t)(g.offset_frac * g.period);
++        p->last_display = now_mp + (v - now);
++    }
++    av_mediacodec_render_buffer_at_time(buffer, when);
++
++done:
++    mp_image_unrefp(&p->next_image);
++}
++
+ static void flip_page(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
++    if (p->timed) {
++        flip_page_timed(vo);
++        return;
++    }
++
+     if (!p->next_image)
+         return;
+ 
+@@ -76,6 +470,15 @@ static void flip_page(struct vo *vo)
+     mp_image_unrefp(&p->next_image);
+ }
+ 
++static void get_vsync(struct vo *vo, struct vo_vsync_info *info)
++{
++    struct priv *p = vo->priv;
++    if (!p->timed || !p->have_last || p->period <= 0)
++        return;
++    info->vsync_duration = p->period;
++    info->last_queue_display_time = p->last_display;
++}
++
+ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+ {
+     struct priv *p = vo->priv;
+@@ -86,6 +489,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+ 
+     talloc_free(p->next_image);
+     p->next_image = mpi;
++    p->next_pts = frame->pts;
++    p->next_synced = frame->display_synced && !frame->still;
+     return VO_TRUE;
+ }
+ 
+@@ -96,11 +501,25 @@ static int query_format(struct vo *vo, int format)
+ 
+ static int control(struct vo *vo, uint32_t request, void *data)
+ {
++    struct priv *p = vo->priv;
++    switch (request) {
++    case VOCTRL_GET_DISPLAY_FPS:
++        if (!p->timed || p->display_fps <= 0)
++            break;
++        *(double *)data = p->display_fps;
++        return VO_TRUE;
++    case VOCTRL_RESET:
++    case VOCTRL_PAUSE:
++        p->have_last = false;
++        return VO_TRUE;
++    }
+     return VO_NOTIMPL;
+ }
+ 
+ static int reconfig(struct vo *vo, struct mp_image_params *params)
+ {
++    struct priv *p = vo->priv;
++    p->have_last = false;
+     return 0;
+ }
+ 
+@@ -109,10 +528,15 @@ static void uninit(struct vo *vo)
+     struct priv *p = vo->priv;
+     mp_image_unrefp(&p->next_image);
+ 
++    if (p->sampling)
++        sampler_release();
++
+     hwdec_devices_remove(vo->hwdec_devs, &p->hwctx);
+     av_buffer_unref(&p->hwctx.av_device_ref);
+ }
+ 
++#define OPT_BASE_STRUCT struct priv
++
+ const struct vo_driver video_out_mediacodec_embed = {
+     .description = "Android (Embedded MediaCodec Surface)",
+     .name = "mediacodec_embed",
+@@ -122,7 +546,13 @@ const struct vo_driver video_out_mediacodec_embed = {
+     .control = control,
+     .draw_frame = draw_frame,
+     .flip_page = flip_page,
++    .get_vsync = get_vsync,
+     .reconfig = reconfig,
+     .uninit = uninit,
+     .priv_size = sizeof(struct priv),
++    .options = (const struct m_option[]) {
++        {"timed", OPT_BOOL(timed)},
++        {0}
++    },
++    .options_prefix = "vo-mediacodec-embed",
+ };

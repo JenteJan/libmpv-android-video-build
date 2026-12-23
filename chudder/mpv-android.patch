@@ -1,0 +1,159 @@
+diff --git a/buildscripts/buildall.sh b/buildscripts/buildall.sh
+index 3250620..7d43812 100755
+--- a/buildscripts/buildall.sh
++++ b/buildscripts/buildall.sh
+@@ -41,7 +41,7 @@ loadarch () {
+ 	unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS
+ 	unset PKG_CONFIG_PATH
+ 
+-	local apilvl=23
++	local apilvl=24
+ 	# ndk_triple: the target triple
+ 	local cc_triple # how the compilers are actually prefixed
+ 	if [[ "$1" == "armv7l" ]]; then
+diff --git a/buildscripts/include/depinfo.sh b/buildscripts/include/depinfo.sh
+index 509846e..6e38d0d 100755
+--- a/buildscripts/include/depinfo.sh
++++ b/buildscripts/include/depinfo.sh
+@@ -4,7 +4,7 @@
+ # Make sure to keep v_ndk and v_ndk_n in sync, both are listed on the NDK download page
+ 
+ v_sdk=11076708_latest
+-v_ndk=r30
++v_ndk=r27d
+ v_ndk_n=30.0.16248370
+ v_sdk_platform=36
+ v_sdk_build_tools=36.0.0
+@@ -31,11 +31,11 @@ dep_fontconfig=(libxml2 freetype2)
+ dep_fribidi=()
+ dep_harfbuzz=()
+ dep_unibreak=()
+-dep_libass=(freetype2 fontconfig fribidi harfbuzz unibreak)
++dep_libass=(freetype2 fribidi harfbuzz unibreak)
+ dep_lua=()
+ dep_libplacebo=()
+ dep_curl=(mbedtls)
+-dep_mpv=(ffmpeg libass lua libplacebo curl)
++dep_mpv=(ffmpeg libass libplacebo)
+ dep_mpv_android=(mpv)
+ 
+ 
+diff --git a/buildscripts/scripts/ffmpeg.sh b/buildscripts/scripts/ffmpeg.sh
+index c7e9567..7bec284 100755
+--- a/buildscripts/scripts/ffmpeg.sh
++++ b/buildscripts/scripts/ffmpeg.sh
+@@ -22,26 +22,30 @@ cpu=armv7-a
+ cpuflags=
+ [[ "$ndk_triple" == "arm"* ]] && cpuflags="$cpuflags -mfpu=neon -mcpu=cortex-a8"
+ 
++# media-kit's "full" set, static into libmpv.so, plus:
++# - the spdif muxer: mpv's audio passthrough wraps the bitstream with it, and
++#   without it mpv's spdif decoder fails silently and playback never starts;
++# - the audio filters Chudder's normalisation uses through mpv's lavfi.
+ args=(
+ 	--target-os=android --enable-cross-compile
+-	--cross-prefix=$ndk_triple- --cc=$CC --pkg-config=pkg-config --nm=llvm-nm
++	--cross-prefix=$ndk_triple- --cc=$CC --pkg-config=pkg-config --nm=llvm-nm --ar=$AR --ranlib=$RANLIB
+ 	--arch=${ndk_triple%%-*} --cpu=$cpu
+ 	--extra-cflags="-I$prefix_dir/include $cpuflags" --extra-ldflags="-L$prefix_dir/lib"
+-
+-	--enable-{jni,mediacodec,mbedtls,libdav1d,libxml2} --disable-vulkan
+-	--disable-static --enable-shared --enable-{gpl,version3}
+-
+-	# disable unneeded parts
+-	--disable-{stripping,doc,programs}
+-	# to keep the build lean we disable some feature quite aggressively:
+-	# - muxers, encoders: mpv-android does not have any way to use these
+-	# - devices: no practical use on Android
+-	--disable-{muxers,encoders,devices}
+-	# useful to taking screenshots
++	--pkg-config-flags=--static
++	--disable-gpl --disable-nonfree --enable-version3
++	--enable-static --disable-shared
++	--disable-{vulkan,iconv,stripping,doc,programs,avdevice,gray,swscale-alpha}
++	--enable-{decoders,demuxers,parsers,bsfs,hwaccels}
++	--disable-{muxers,encoders,protocols,devices,filters}
++	--enable-{jni,mediacodec,mbedtls,libdav1d,libxml2,network}
++	--disable-{dxva2,vaapi,vdpau,bzlib,linux-perf,videotoolbox,audiotoolbox}
++	--enable-{small,optimizations,runtime-cpudetect}
++	--enable-muxer=spdif
++	--enable-filter=overlay,equalizer,loudnorm,dynaudnorm,acompressor,aformat,aresample,anull,null,format,scale
++	--enable-protocol=async,cache,crypto,data,ffrtmphttp,file,ftp,hls,http,httpproxy,https,pipe,rtmp,rtmps,rtmpt,rtmpts,rtp,subfile,tcp,tls,srt
+ 	--enable-encoder=mjpeg,png
+-	# useful for the `dump-cache` command
+-	--enable-muxer=mov,matroska,mpegts
+ )
++
+ ../configure "${args[@]}"
+ 
+ make -j$cores
+diff --git a/buildscripts/scripts/libass.sh b/buildscripts/scripts/libass.sh
+index 56be070..5e544e7 100755
+--- a/buildscripts/scripts/libass.sh
++++ b/buildscripts/scripts/libass.sh
+@@ -22,7 +22,7 @@ cd _build$ndk_suffix
+ ../configure \
+ 	--host=$ndk_triple --with-pic $asm_args \
+ 	--enable-static --disable-shared \
+-	--enable-libunibreak --enable-fontconfig
++	--enable-libunibreak --disable-fontconfig --disable-require-system-font-provider
+ 
+ make -j$cores
+ make DESTDIR="$prefix_dir" install
+diff --git a/buildscripts/scripts/libplacebo.sh b/buildscripts/scripts/libplacebo.sh
+index fac33d9..aa91ed7 100755
+--- a/buildscripts/scripts/libplacebo.sh
++++ b/buildscripts/scripts/libplacebo.sh
+@@ -22,4 +22,4 @@ DESTDIR="$prefix_dir" ninja -C $build install
+ 
+ # add missing library for static linking
+ # this isn't "-lstdc++" due to a meson bug: https://github.com/mesonbuild/meson/issues/11300
+-${SED:-sed} '/^Libs:/ s|$| -lc++|' "$prefix_dir/lib/pkgconfig/libplacebo.pc" -i
++${SED:-sed} '/^Libs:/ s|$| -l:libc++_static.a -l:libc++abi.a|' "$prefix_dir/lib/pkgconfig/libplacebo.pc" -i
+diff --git a/buildscripts/scripts/mbedtls.sh b/buildscripts/scripts/mbedtls.sh
+index ef3598b..3a03e22 100755
+--- a/buildscripts/scripts/mbedtls.sh
++++ b/buildscripts/scripts/mbedtls.sh
+@@ -21,5 +21,16 @@ fi
+ # since 3.6.6 mbedTLS defaults to /dev/random, which is known to block unnecessarily
+ ./scripts/config.py set MBEDTLS_PLATFORM_DEV_RANDOM '"/dev/urandom"'
+ 
+-make -j$cores no_test
+-make DESTDIR="$prefix_dir" install
++# FFmpeg's tls_open() calls psa_crypto_init() on every connection, and mpv opens
++# streams, external subtitles and the next file on several threads at once.
++# Without threading support the first concurrent inits race on PSA's global RNG
++# (NULL writes in mbedtls_sha512_starts, double frees in mbedtls_md_free);
++# mbedTLS documents psa_crypto_init() as thread-safe only with these two.
++./scripts/config.py set MBEDTLS_THREADING_C
++./scripts/config.py set MBEDTLS_THREADING_PTHREAD
++# Bionic has pthreads in libc and no libpthread; any THREADING value other than
++# "pthread" stops mbedTLS's own programs from linking -lpthread.
++threading=bionic
++
++make -j$cores THREADING=$threading no_test
++make THREADING=$threading DESTDIR="$prefix_dir" install
+diff --git a/buildscripts/scripts/mpv.sh b/buildscripts/scripts/mpv.sh
+index b1ad44a..77f05c9 100755
+--- a/buildscripts/scripts/mpv.sh
++++ b/buildscripts/scripts/mpv.sh
+@@ -16,15 +16,13 @@ fi
+ unset CC CXX # meson wants these unset
+ 
+ meson setup $build --cross-file "$prefix_dir"/crossfile.txt \
++	--prefer-static \
+ 	--default-library shared \
+-	-Diconv=disabled -D{lua,libcurl}=enabled \
++	-Dgpl=false \
+ 	-Dlibmpv=true -Dcplayer=false \
++	-Dlua=disabled -Dlibcurl=disabled \
++	-Diconv=disabled -Dvulkan=disabled \
+ 	-Dmanpage-build=disabled
+ 
+ ninja -C $build -j$cores
+-if [ -f $build/libmpv.a ]; then
+-	echo >&2 "Meson fucked up, forcing rebuild."
+-	$0 clean
+-	exec $0 build
+-fi
+ DESTDIR="$prefix_dir" ninja -C $build install
